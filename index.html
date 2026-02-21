@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>AR Hand Tracker</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+
+  #container { position: relative; width: 100vw; height: 100vh; }
+
+  video {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+  }
+
+  canvas {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    transform: scaleX(-1);
+  }
+
+  #hud {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none; z-index: 10;
+  }
+
+  #fps {
+    position: absolute; top: 12px; left: 12px;
+    color: #0f0; font-size: 13px; font-weight: bold;
+    text-shadow: 0 0 8px #0f0;
+  }
+
+  #mode-label {
+    position: absolute; top: 28px; left: 12px;
+    color: #0f0; font-size: 11px;
+    text-shadow: 0 0 6px #0f0;
+  }
+
+  #controls {
+    position: absolute; bottom: 20px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; gap: 8px; z-index: 20;
+  }
+
+  button {
+    background: rgba(0,0,0,0.75);
+    border: 1px solid #0f0; color: #0f0;
+    padding: 10px 16px; font-family: 'Courier New';
+    font-size: 12px; cursor: pointer;
+    text-shadow: 0 0 6px #0f0;
+    box-shadow: 0 0 8px rgba(0,255,0,0.2);
+    transition: all 0.15s;
+  }
+  button:active { background: #0f0; color: #000; }
+
+  #loading {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    text-align: center; z-index: 100; color: #0f0;
+  }
+  #loading h2 { font-size: 16px; margin-bottom: 12px; text-shadow: 0 0 10px #0f0; }
+  #loading p { font-size: 11px; color: #0a0; margin-top: 6px; }
+  .spin {
+    width: 40px; height: 40px;
+    border: 2px solid #030; border-top: 2px solid #0f0;
+    border-radius: 50%; animation: sp 0.8s linear infinite;
+    margin: 12px auto;
+  }
+  @keyframes sp { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+
+  <div id="hud">
+    <div id="fps">FPS: --</div>
+    <div id="mode-label">ROTATING CUBE</div>
+  </div>
+
+  <div id="loading">
+    <h2>⟳ ЗАГРУЗКА</h2>
+    <div class="spin"></div>
+    <p id="loadMsg">Инициализация...</p>
+  </div>
+
+  <div id="controls">
+    <button onclick="switchCam('user')">📱 ФРОНТ</button>
+    <button onclick="switchCam('environment')">📷 ЗАДНЯЯ</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection@2.0.0/dist/hand-pose-detection.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-detection@1.0.1/dist/face-detection.js"></script>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const loadingEl = document.getElementById('loading');
+const fpsEl = document.getElementById('fps');
+
+let handDetector = null;
+let faceDetector = null;
+let currentStream = null;
+let cubeAngle = 0;
+let frameCount = 0, lastFpsTime = 0, fps = 0;
+
+// Hand skeleton connections (like the reference image)
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[0,17],[17,18],[18,19],[19,20],
+];
+
+// 3D Cube vertices
+const CUBE_VERTS = [
+  [-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+  [-1,-1, 1],[1,-1, 1],[1,1, 1],[-1,1, 1],
+];
+const CUBE_EDGES = [
+  [0,1],[1,2],[2,3],[3,0],
+  [4,5],[5,6],[6,7],[7,4],
+  [0,4],[1,5],[2,6],[3,7],
+];
+
+async function init() {
+  setLoad('TensorFlow...');
+  await tf.ready();
+
+  setLoad('Загрузка модели рук...');
+  handDetector = await handPoseDetection.createDetector(
+    handPoseDetection.SupportedModels.MediaPipeHands,
+    { runtime: 'tfjs', maxHands: 2 }
+  );
+
+  setLoad('Загрузка модели лиц...');
+  try {
+    faceDetector = await faceDetection.createDetector(
+      faceDetection.SupportedModels.MediaPipeFaceDetector,
+      { runtime: 'tfjs', maxFaces: 3 }
+    );
+  } catch(e) {}
+
+  setLoad('Запуск камеры...');
+  await startCamera('user');
+  loadingEl.style.display = 'none';
+  loop();
+}
+
+function setLoad(msg) { document.getElementById('loadMsg').textContent = msg; }
+
+async function startCamera(facing) {
+  if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+  try {
+    currentStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }
+    });
+    video.srcObject = currentStream;
+    await new Promise(r => video.onloadedmetadata = r);
+    video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+  } catch(e) {
+    loadingEl.innerHTML = '<h2 style="color:#f00">❌ НЕТ ДОСТУПА К КАМЕРЕ</h2><p style="color:#888;margin-top:10px">Нужен HTTPS или localhost</p>';
+    loadingEl.style.display = 'block';
+  }
+}
+
+function switchCam(facing) { startCamera(facing); }
+
+async function loop() {
+  if (video.readyState >= 2) {
+    // FPS
+    frameCount++;
+    const now = performance.now();
+    if (now - lastFpsTime >= 1000) {
+      fps = frameCount; frameCount = 0; lastFpsTime = now;
+      fpsEl.textContent = `FPS: ${fps}`;
+    }
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    cubeAngle += 0.025;
+
+    // Detect
+    let hands = [], faces = [];
+    try { hands = await handDetector.estimateHands(video); } catch(e) {}
+    try { if (faceDetector) faces = await faceDetector.estimateFaces(video); } catch(e) {}
+
+    // Draw faces
+    faces.forEach(face => drawFace(face));
+
+    // Draw hands
+    hands.forEach((hand, i) => {
+      const isLeft = hand.handedness === 'Left';
+      // Color: white/pink like reference
+      const color = isLeft ? '#ffffff' : '#ff69b4';
+      drawHandSkeleton(hand.keypoints, color);
+      drawHandLabel(hand.keypoints, hand.handedness, color);
+
+      // Draw 3D cube on index finger tip (keypoint 8)
+      if (hand.keypoints.length > 8) {
+        const tip = hand.keypoints[8];
+        const base = hand.keypoints[5];
+        // Scale cube based on hand size
+        const handSize = Math.hypot(
+          hand.keypoints[0].x - hand.keypoints[9].x,
+          hand.keypoints[0].y - hand.keypoints[9].y
+        );
+        const cubeSize = handSize * 0.25;
+        
+        // Only draw cube on first hand detected (like reference shows one cube)
+        if (i === 0) {
+          drawCube(tip.x, tip.y, cubeSize, cubeAngle);
+        }
+      }
+    });
+  }
+
+  requestAnimationFrame(loop);
+}
+
+function drawHandSkeleton(kps, color) {
+  ctx.shadowBlur = 0;
+  
+  // Draw bones
+  HAND_CONNECTIONS.forEach(([a, b]) => {
+    if (!kps[a] || !kps[b]) return;
+    ctx.beginPath();
+    ctx.moveTo(kps[a].x, kps[a].y);
+    ctx.lineTo(kps[b].x, kps[b].y);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.9;
+    ctx.stroke();
+  });
+
+  // Draw joints
+  kps.forEach((kp, i) => {
+    ctx.beginPath();
+    const r = (i === 0) ? 6 : 4; // wrist bigger
+    ctx.arc(kp.x, kp.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 1;
+    ctx.fill();
+    
+    // Fingertips get ring
+    if ([4,8,12,16,20].includes(i)) {
+      ctx.beginPath();
+      ctx.arc(kp.x, kp.y, r + 3, 0, Math.PI * 2);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.globalAlpha = 0.5;
+      ctx.stroke();
+    }
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawHandLabel(kps, handedness, color) {
+  // Label near wrist
+  const wrist = kps[0];
+  if (!wrist) return;
+  const label = handedness === 'Left' ? 'L' : 'R';
+  ctx.font = 'bold 18px Courier New';
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.fillText(label, wrist.x, wrist.y + 20);
+}
+
+function drawFace(face) {
+  // Subtle face outline like reference (person just visible, no heavy UI)
+  // Just draw keypoints lightly
+  if (face.keypoints) {
+    face.keypoints.forEach(kp => {
+      ctx.beginPath();
+      ctx.arc(kp.x, kp.y, 2, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,255,255,0.4)';
+      ctx.fill();
+    });
+  }
+}
+
+function drawCube(cx, cy, size, angle) {
+  // Rotate cube on Y and X axes
+  const cosY = Math.cos(angle), sinY = Math.sin(angle);
+  const cosX = Math.cos(angle * 0.6), sinX = Math.sin(angle * 0.6);
+
+  function project(v) {
+    // Rotate Y
+    let x = v[0] * cosY - v[2] * sinY;
+    let z = v[0] * sinY + v[2] * cosY;
+    let y = v[1];
+    // Rotate X
+    let y2 = y * cosX - z * sinX;
+    let z2 = y * sinX + z * cosX;
+    // Simple perspective
+    const fov = 3.5;
+    const scale = fov / (fov + z2);
+    return {
+      x: cx + x * size * scale,
+      y: cy + y2 * size * scale,
+      z: z2
+    };
+  }
+
+  const projected = CUBE_VERTS.map(project);
+
+  // Draw edges
+  CUBE_EDGES.forEach(([a, b]) => {
+    const pa = projected[a], pb = projected[b];
+    // Color based on depth
+    const depth = (pa.z + pb.z) / 2;
+    const bright = Math.round(180 + depth * 30);
+    ctx.beginPath();
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.strokeStyle = `rgb(0, ${bright}, 0)`;
+    ctx.lineWidth = 2;
+    ctx.shadowColor = '#0f0';
+    ctx.shadowBlur = 8;
+    ctx.stroke();
+  });
+
+  // Draw vertices as dots
+  projected.forEach(p => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#0f0';
+    ctx.shadowColor = '#0f0';
+    ctx.shadowBlur = 10;
+    ctx.fill();
+  });
+
+  ctx.shadowBlur = 0;
+}
+
+init().catch(e => {
+  document.getElementById('loadMsg').textContent = 'Ошибка: ' + e.message;
+});
+</script>
+</body>
+</html>
